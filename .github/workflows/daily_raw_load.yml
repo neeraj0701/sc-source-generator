@@ -32,14 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        catalog:
-          - dev_sc_control_tower
-          - tst_sc_control_tower
-          - sc_control_tower
-    if: >
-      github.event_name == 'schedule' ||
-      inputs.catalog == 'all' ||
-      inputs.catalog == matrix.catalog
+        catalog: ${{ fromJSON((github.event_name == 'schedule' || inputs.catalog == 'all') && '["dev_sc_control_tower","tst_sc_control_tower","sc_control_tower"]' || format('["{0}"]', inputs.catalog)) }}
     steps:
       - uses: actions/checkout@v4
 
