@@ -17,11 +17,12 @@ on:
           - tst_sc_control_tower
           - sc_control_tower
       scale:
-        description: Dataset scale
+        description: Dataset scale (auto = dev:small, tst:medium, prod:prod)
         required: true
-        default: small
+        default: auto
         type: choice
         options:
+          - auto
           - small
           - medium
           - prod
@@ -47,9 +48,18 @@ jobs:
 
       - name: Generate and upload daily batch (${{ matrix.catalog }})
         run: |
+          SCALE="${{ inputs.scale || 'auto' }}"
+          if [ "$SCALE" = "auto" ]; then
+            case "${{ matrix.catalog }}" in
+              dev_sc_control_tower) SCALE="small" ;;
+              tst_sc_control_tower) SCALE="medium" ;;
+              sc_control_tower)     SCALE="prod" ;;
+            esac
+          fi
+          echo "Running sync_to_volume.py for ${{ matrix.catalog }} with scale=$SCALE"
           python3 src/generators/sync_to_volume.py \
             --catalog "${{ matrix.catalog }}" \
-            --scale "${{ inputs.scale || 'small' }}"
+            --scale "$SCALE"
         env:
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
