@@ -18,7 +18,11 @@ def _cli(args: list[str], profile: str | None = None, check: bool = True) -> sub
     cmd = ["databricks", *args]
     if profile:
         cmd.extend(["--profile", profile])
-    return subprocess.run(cmd, capture_output=True, text=True, check=check)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if check and res.returncode != 0:
+        msg = (res.stderr or res.stdout or "").strip()
+        raise RuntimeError(f"Command failed ({' '.join(cmd)}): {msg}")
+    return res
 
 
 def _fs_ls(volume_path: str, profile: str | None) -> list[dict]:
@@ -60,6 +64,10 @@ def _upload_tree(upload_root: Path, vol_root: str, profile: str | None) -> int:
     ]
     if not pairs:
         return 0
+
+    parent_dirs = sorted({f"{vol_root}/{f.relative_to(upload_root).parent.as_posix()}" for f, _ in pairs})
+    for d in parent_dirs:
+        _cli(["fs", "mkdirs", d], profile)
 
     def _cp(pair: tuple[Path, str]) -> None:
         local_file, dest = pair
