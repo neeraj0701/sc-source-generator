@@ -54,6 +54,24 @@ def _touch_existing_bol_names(vol_root: str, local_docs: Path, profile: str | No
             (local_docs / item["name"]).touch()
 
 
+def _clear_volume_contents(vol_root: str, profile: str | None) -> None:
+    targets: list[tuple[str, bool]] = []
+    for folder in FOLDERS:
+        base = f"{vol_root}/{folder}"
+        for item in _fs_ls(base, profile):
+            name = item["name"].rstrip("/")
+            targets.append((f"{base}/{name}", bool(item.get("is_directory"))))
+    if not targets:
+        return
+
+    def _rm(entry: tuple[str, bool]) -> None:
+        path, is_dir = entry
+        _cli(["fs", "rm", "-r", path] if is_dir else ["fs", "rm", path], profile)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_rm, targets))
+
+
 def _upload_tree(upload_root: Path, vol_root: str, profile: str | None) -> int:
     pairs = [
         (f, f"{vol_root}/{f.relative_to(upload_root).as_posix()}")
@@ -81,6 +99,7 @@ def _upload_tree(upload_root: Path, vol_root: str, profile: str | None) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", required=True)
+    parser.add_argument("--mode", choices=["auto", "initial"], default="auto")
     parser.add_argument("--scale", choices=["small", "medium", "prod"], default="small")
     parser.add_argument("--sources", choices=["all", "erp", "streaming", "pdfs"], default="all")
     parser.add_argument("--profile", default=None)
@@ -90,11 +109,16 @@ def main() -> None:
     sample_base = ROOT / "sample_data" / args.catalog
     staging_base = ROOT / "staging_latest" / args.catalog
 
-    existing_ships = [
-        x for x in _fs_ls(f"{vol_root}/erp_extracts/erp_shipments", args.profile)
-        if x["name"].endswith(".parquet")
-    ]
-    mode = "incremental" if existing_ships else "initial"
+    if args.mode == "initial":
+        print(f"[{args.catalog}] Fresh initial reload requested; clearing existing Volume contents...")
+        _clear_volume_contents(vol_root, args.profile)
+        mode = "initial"
+    else:
+        existing_ships = [
+            x for x in _fs_ls(f"{vol_root}/erp_extracts/erp_shipments", args.profile)
+            if x["name"].endswith(".parquet")
+        ]
+        mode = "incremental" if existing_ships else "initial"
 
     gen_cmd = [
         sys.executable,
