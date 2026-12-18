@@ -1,0 +1,62 @@
+name: Daily Raw Landing Data Load (dev, tst, prod)
+
+on:
+  schedule:
+    # 10:00 AM IST (UTC+05:30) = 04:30 UTC daily
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+    inputs:
+      catalog:
+        description: Target catalog to load
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - dev_sc_control_tower
+          - tst_sc_control_tower
+          - sc_control_tower
+      scale:
+        description: Dataset scale
+        required: true
+        default: small
+        type: choice
+        options:
+          - small
+          - medium
+          - prod
+
+jobs:
+  load_raw_landing:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        catalog:
+          - dev_sc_control_tower
+          - tst_sc_control_tower
+          - sc_control_tower
+    if: >
+      github.event_name == 'schedule' ||
+      inputs.catalog == 'all' ||
+      inputs.catalog == matrix.catalog
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install generator dependencies
+        run: pip install --quiet pandas pyarrow
+
+      - uses: databricks/setup-cli@main
+
+      - name: Generate and upload daily batch (${{ matrix.catalog }})
+        run: |
+          python3 src/generators/sync_to_volume.py \
+            --catalog "${{ matrix.catalog }}" \
+            --scale "${{ inputs.scale || 'small' }}"
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}

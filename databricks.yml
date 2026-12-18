@@ -1,0 +1,78 @@
+bundle:
+  name: supply-chain-control-tower
+
+variables:
+  catalog:
+    description: Target Unity Catalog name
+    default: sc_control_tower
+  raw_volume_path:
+    description: Base Unity Catalog Volume path for landing data
+    default: /Volumes/sc_control_tower/raw_landing
+  data_scale:
+    description: Dataset scale preset (small, medium, prod)
+    default: medium
+  warehouse_id:
+    description: SQL Warehouse ID for executing Unity Catalog setup and SQL tasks
+    default: "REPLACE_WITH_YOUR_2XS_WAREHOUSE_ID"
+
+resources:
+  pipelines:
+    supply_chain_lakeflow_pipeline:
+      name: "[${bundle.target}] Supply Chain & Retail Lakeflow Pipeline"
+      catalog: ${var.catalog}
+      target: silver
+      serverless: true
+      continuous: false # Keep false for Free Edition fair-usage quotas; set true on Azure if needed
+      channel: CURRENT
+      libraries:
+        - file:
+            path: ./src/pipelines/lakeflow_sc_pipeline.py
+      configuration:
+        sc.catalog: ${var.catalog}
+        sc.raw_volume_path: ${var.raw_volume_path}
+
+  jobs:
+    supply_chain_orchestrator:
+      name: "[${bundle.target}] Supply Chain End-to-End Orchestrator"
+      tasks:
+        - task_key: setup_unity_catalog
+          sql_task:
+            file:
+              path: ./src/sql/00_unity_catalog_setup.sql
+            warehouse_id: ${var.warehouse_id}
+        - task_key: generate_micro_batch_data
+          depends_on:
+            - task_key: setup_unity_catalog
+          environment_key: default_env
+          spark_python_task:
+            python_file: ./src/generators/generate_3_sources.py
+            parameters:
+              - "--output-base"
+              - ${var.raw_volume_path}
+              - "--mode"
+              - "incremental"
+              - "--scale"
+              - ${var.data_scale}
+        - task_key: run_lakeflow_pipeline
+          depends_on:
+            - task_key: generate_micro_batch_data
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.supply_chain_lakeflow_pipeline.id}
+      environments:
+        - environment_key: default_env
+          spec:
+            environment_version: "2"
+
+targets:
+  free_edition:
+    mode: development
+    default: true
+    variables:
+      warehouse_id: "928057506549161"
+
+  azure_prod:
+    mode: production
+    variables:
+      catalog: sc_control_tower_prod
+      raw_volume_path: /Volumes/sc_control_tower_prod/raw_landing
+      warehouse_id: "REPLACE_WITH_AZURE_SQL_WAREHOUSE_ID"
