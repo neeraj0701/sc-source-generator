@@ -2,8 +2,8 @@ name: Daily Raw Landing Data Load (dev, tst, prod)
 
 on:
   schedule:
-    # 10:00 AM IST (UTC+05:30) = 04:30 UTC daily
-    - cron: "30 4 * * *"
+    # 09:47 AM IST (UTC+05:30) = 04:17 UTC daily (off-peak minute avoids :00/:30 queue congestion)
+    - cron: "17 4 * * *"
   workflow_dispatch:
     inputs:
       catalog:
