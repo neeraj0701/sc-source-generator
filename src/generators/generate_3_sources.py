@@ -184,6 +184,16 @@ def _next_id_offset(erp_dir: Path, table_name: str, col_name: str, default_base:
     return int(series.astype(str).str.split("-").str[-1].astype(int).max())
 
 
+def _load_existing_rows(erp_dir: Path, table_name: str, key_col: str, fallback: list[dict]) -> list[dict]:
+    """Load persisted master rows from existing Parquet files so newly added records remain active."""
+    table_dir = erp_dir / table_name
+    files = sorted(table_dir.glob("*.parquet")) if table_dir.exists() else []
+    if not files:
+        return list(fallback)
+    df = pd.concat([pd.read_parquet(p) for p in files], ignore_index=True)
+    return df.drop_duplicates(subset=[key_col], keep="last").to_dict(orient="records")
+
+
 def build_reference_masters(now: datetime, rng: random.Random) -> tuple[list[dict], list[dict], list[dict], list[dict], list[dict]]:
     suppliers: list[dict] = []
     for idx in range(25):
@@ -1067,29 +1077,11 @@ def generate_incremental_delta(
 ) -> dict[str, dict]:
     """Generate a new daily/on-demand incremental batch across ERP Parquet, streams & BOL PDFs."""
     batch_stamp = now.strftime("%Y%m%d_%H%M%S")
-    sku_map = {k["sku_id"]: k for k in skus}
-    sup_to_skus: dict[str, list[dict]] = {}
-    for ss in supplier_skus:
-        sup_to_skus.setdefault(ss["supplier_id"], []).append(ss)
+    skus = _load_existing_rows(erp_dir, "erp_products_skus", "sku_id", skus)
+    supplier_skus = _load_existing_rows(erp_dir, "erp_supplier_skus", "sourcing_id", supplier_skus)
 
-    dcs_and_stores = [l for l in locations if l["location_type"] in ("REGIONAL_DC", "RETAIL_STORE")]
-    dc_locs = [l for l in locations if l["location_type"] == "REGIONAL_DC"]
-    cold_hub_locs = [l for l in locations if l["location_type"] == "COLD_HUB"]
-    store_locs = [l for l in locations if l["location_type"] == "RETAIL_STORE"]
-
-    # 1. Supplier CDC updates (for SCD Type 2 testing)
-    sup_updates = [
-        {**s, "lead_time_days": max(1, s["lead_time_days"] + rng.choice([-1, 0, 1])), "updated_at": now.isoformat()}
-        for s in rng.sample(suppliers, 5)
-    ]
-    write_parquet_table(
-        erp_dir, "erp_suppliers",
-        ["supplier_id", "supplier_name", "origin_city", "country", "tier", "lead_time_days",
-         "payment_terms", "reliability_baseline", "primary_contact_email", "updated_at"],
-        sup_updates, batch_stamp, staging_erp_dir,
-    )
-
-    # 2. New Purchase Orders, PO Lines, Shipments & Dock GRNs continuing cleanly from max IDs
+    # 1. Keep suppliers, locations, and carriers steady on incremental runs.
+    #    Twice a week (Mon=0, Thu=3), launch new SKUs, supplier-SKU links, and customer sign-ups.
     po_start = _next_id_offset(erp_dir, "erp_purchase_orders", "po_id", 100000) + 1
     line_seq = _next_id_offset(erp_dir, "erp_purchase_order_lines", "po_line_id", 0) + 1
     grn_seq = _next_id_offset(erp_dir, "erp_goods_receipts", "grn_id", 900000) + 1
@@ -1097,6 +1089,94 @@ def generate_incremental_delta(
     co_start = _next_id_offset(erp_dir, "erp_customer_orders", "customer_order_id", 500000) + 1
     col_seq = _next_id_offset(erp_dir, "erp_customer_order_lines", "order_line_id", 0) + 1
     cust_max = _next_id_offset(erp_dir, "erp_customers", "customer_id", 10000 + cfg["customers"])
+
+    dc_locs = [l for l in locations if l["location_type"] == "REGIONAL_DC"]
+    cold_hub_locs = [l for l in locations if l["location_type"] == "COLD_HUB"]
+    store_locs = [l for l in locations if l["location_type"] == "RETAIL_STORE"]
+    dcs_and_stores = [l for l in locations if l["location_type"] in ("REGIONAL_DC", "RETAIL_STORE")]
+
+    if now.weekday() in (0, 3):
+        sku_start = _next_id_offset(erp_dir, "erp_products_skus", "sku_id", 9000) + 1
+        src_start = _next_id_offset(erp_dir, "erp_supplier_skus", "sourcing_id", 0) + 1
+        new_skus: list[dict] = []
+        new_supplier_skus: list[dict] = []
+        for s_off in range(3):
+            sku_num = sku_start + s_off
+            cat, cold, tmin, tmax, shelf, pmin, pmax = rng.choice(CATEGORIES)
+            price = round(rng.uniform(pmin, pmax), 2)
+            cost = round(price * rng.uniform(0.52, 0.72), 2)
+            sku = {
+                "sku_id": f"SKU-{sku_num}",
+                "sku_name": f"{cat} Item #{sku_num - 9000:03d}",
+                "category": cat,
+                "requires_cold_chain": cold,
+                "target_temp_min_c": tmin,
+                "target_temp_max_c": tmax,
+                "shelf_life_days": shelf,
+                "unit_cost_usd": cost,
+                "unit_price_usd": price,
+                "weight_kg": round(rng.uniform(1.2, 28.0), 2),
+            }
+            new_skus.append(sku)
+            for rank, sup in enumerate(rng.sample(suppliers, 3), start=1):
+                cost_mult = 1.0 if rank == 1 else rng.uniform(1.03, 1.12)
+                new_supplier_skus.append({
+                    "sourcing_id": f"SRC-{src_start:04d}",
+                    "supplier_id": sup["supplier_id"],
+                    "sku_id": sku["sku_id"],
+                    "contract_unit_cost_usd": round(cost * cost_mult, 2),
+                    "min_order_qty": rng.choice([25, 50, 100]),
+                    "lead_time_days": sup["lead_time_days"] + (0 if rank == 1 else 1),
+                    "is_primary_supplier": rank == 1,
+                    "backup_priority_rank": rank,
+                })
+                src_start += 1
+        write_parquet_table(
+            erp_dir, "erp_products_skus",
+            ["sku_id", "sku_name", "category", "requires_cold_chain", "target_temp_min_c",
+             "target_temp_max_c", "shelf_life_days", "unit_cost_usd", "unit_price_usd", "weight_kg"],
+            new_skus, batch_stamp, staging_erp_dir,
+        )
+        write_parquet_table(
+            erp_dir, "erp_supplier_skus",
+            ["sourcing_id", "supplier_id", "sku_id", "contract_unit_cost_usd", "min_order_qty",
+             "lead_time_days", "is_primary_supplier", "backup_priority_rank"],
+            new_supplier_skus, batch_stamp, staging_erp_dir,
+        )
+        skus.extend(new_skus)
+        supplier_skus.extend(new_supplier_skus)
+
+        new_cust_count = max(5, cfg["customers"] // 40)
+        new_customers: list[dict] = []
+        for c_off in range(1, new_cust_count + 1):
+            c_num = cust_max + c_off
+            fn, ln = rng.choice(FIRST_NAMES), rng.choice(LAST_NAMES)
+            home = rng.choice(store_locs)
+            new_customers.append({
+                "customer_id": f"CUST-{c_num}",
+                "customer_name": f"{fn} {ln}",
+                "email": f"{fn.lower()}.{ln.lower()}.{c_num}@shopper.example.com",
+                "loyalty_tier": rng.choices(["BRONZE", "SILVER", "GOLD", "VIP"], weights=[0.40, 0.30, 0.20, 0.10])[0],
+                "customer_segment": rng.choice(["REGULAR", "FAMILY_FRESH", "BULK_BUYER", "ONLINE_FIRST"]),
+                "home_store_id": home["location_id"],
+                "city": home["city"],
+                "region": home["region"],
+                "signup_date": now.date().isoformat(),
+            })
+        write_parquet_table(
+            erp_dir, "erp_customers",
+            ["customer_id", "customer_name", "email", "loyalty_tier", "customer_segment",
+             "home_store_id", "city", "region", "signup_date"],
+            new_customers, batch_stamp, staging_erp_dir,
+        )
+        cust_max += new_cust_count
+
+    sku_map = {k["sku_id"]: k for k in skus}
+    sup_to_skus: dict[str, list[dict]] = {}
+    for ss in supplier_skus:
+        sup_to_skus.setdefault(ss["supplier_id"], []).append(ss)
+
+    # 2. New Purchase Orders, PO Lines, Shipments & Dock GRNs continuing cleanly from max IDs
 
     new_po_count = max(40, cfg["pos_orders"] // 20)
     po_headers, po_lines, shipments, grns = [], [], [], []
@@ -1361,12 +1441,13 @@ def main() -> None:
             )
 
         if src_choice in ("all", "streaming"):
+            active_skus = _load_existing_rows(erp_dir, "erp_products_skus", "sku_id", skus)
             tel_count = max(500, cfg["telemetry"] // 10)
             pos_evt_count = max(300, cfg["pos_events"] // 10)
             target_stream_dir = staging_stream if staging_stream else stream_dir
             target_pos_dir = staging_pos_stream if staging_pos_stream else pos_stream_dir
             generate_streaming_batches(
-                target_stream_dir, target_pos_dir, shipment_risk_profile, locations, skus,
+                target_stream_dir, target_pos_dir, shipment_risk_profile, locations, active_skus,
                 tel_count, pos_evt_count, cfg["customers"], now, rng,
                 incremental_only=True,
             )
